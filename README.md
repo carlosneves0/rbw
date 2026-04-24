@@ -96,6 +96,40 @@ configuration options:
 * `pinentry`: The
   [pinentry](https://www.gnupg.org/related_software/pinentry/index.html)
   executable to use. Defaults to `pinentry`.
+* `enable_pin_unlock`: When set to `true`, enables biometric/OS-password
+  unlock via the commands below. After a successful master-password unlock,
+  `rbw-agent` stores the in-memory vault key (a random 64-byte blob — never
+  the master password) using `session_save_command`. On subsequent unlocks
+  (after `lock_timeout`, `rbw lock`, or a restart), the key is loaded back
+  via `session_load_command`, so the master password is only required once
+  per vault registration. Defaults to `false`.
+* `session_save_command`: Shell command used to persist the session blob.
+  The blob is written to the command's stdin. Example:
+  `keychain-touchid set rbw-session`.
+* `session_load_command`: Shell command used to retrieve the session blob.
+  The blob is expected on stdout; a non-zero exit code is treated as a cache
+  miss, falling back to pinentry. Example: `keychain-touchid get rbw-session`.
+* `session_clear_command`: Shell command run by `rbw purge` to remove the
+  stored session blob alongside the local database. Example:
+  `keychain-touchid del rbw-session`.
+
+#### macOS Touch ID / OS-password unlock with `keychain-touchid`
+
+[`keychain-touchid`](https://github.com/doy/rbw) stores secrets in the macOS
+Keychain gated by Touch ID or the login password (via `LAContext`). One-time
+setup:
+
+```sh
+rbw config set enable_pin_unlock true
+rbw config set session_save_command "keychain-touchid set rbw-session"
+rbw config set session_load_command "keychain-touchid get rbw-session"
+rbw config set session_clear_command "keychain-touchid del rbw-session"
+```
+
+After running `rbw unlock` once (which prompts for the master password and
+saves the session to the Keychain), all subsequent unlocks prompt only for
+Touch ID or the OS login password. Running `rbw purge` removes both the local
+database and the Keychain entry.
 
 ### Profiles
 

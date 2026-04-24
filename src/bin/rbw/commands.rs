@@ -1269,6 +1269,20 @@ pub fn config_set(key: &str, value: &str) -> anyhow::Result<()> {
             config.sync_interval = interval;
         }
         "pinentry" => config.pinentry = value.to_string(),
+        "enable_pin_unlock" => {
+            config.enable_pin_unlock = value
+                .parse()
+                .context("enable_pin_unlock must be true or false")?;
+        }
+        "session_load_command" => {
+            config.session_load_command = Some(value.to_string());
+        }
+        "session_save_command" => {
+            config.session_save_command = Some(value.to_string());
+        }
+        "session_clear_command" => {
+            config.session_clear_command = Some(value.to_string());
+        }
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1298,6 +1312,10 @@ pub fn config_unset(key: &str) -> anyhow::Result<()> {
             config.lock_timeout = rbw::config::default_lock_timeout();
         }
         "pinentry" => config.pinentry = rbw::config::default_pinentry(),
+        "enable_pin_unlock" => config.enable_pin_unlock = false,
+        "session_load_command" => config.session_load_command = None,
+        "session_save_command" => config.session_save_command = None,
+        "session_clear_command" => config.session_clear_command = None,
         _ => return Err(anyhow::anyhow!("invalid config key: {key}")),
     }
     config.save()?;
@@ -1942,6 +1960,16 @@ pub fn lock() -> anyhow::Result<()> {
 
 pub fn purge() -> anyhow::Result<()> {
     stop_agent()?;
+
+    if let Ok(config) = rbw::config::Config::load() {
+        if let Some(cmd) = config.session_clear_command.as_deref() {
+            // best-effort: wipe the keychain session entry alongside the db
+            let _ = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(cmd)
+                .status();
+        }
+    }
 
     remove_db()?;
 

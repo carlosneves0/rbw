@@ -1,5 +1,6 @@
 use anyhow::Context as _;
 use sha2::Digest as _;
+use tokio::io::AsyncWriteExt as _;
 
 pub async fn register(
     sock: &mut crate::sock::Sock,
@@ -341,7 +342,7 @@ async fn login_success(
     sync(None, state.clone()).await?;
     let db = load_db().await?;
 
-    let Some(protected_private_key) = db.protected_private_key else {
+    let Some(ref protected_private_key) = db.protected_private_key else {
         return Err(anyhow::anyhow!(
             "failed to find protected private key in db"
         ));
@@ -355,12 +356,15 @@ async fn login_success(
         memory,
         parallelism,
         &protected_key,
-        &protected_private_key,
+        protected_private_key,
         &db.protected_org_keys,
     );
 
     match res {
         Ok((keys, org_keys)) => {
+            if let Ok(config) = rbw::config::Config::load_async().await {
+                try_save_session(&config, &db, &keys, &org_keys).await;
+            }
             let mut state = state.lock().await;
             state.priv_key = Some(keys);
             state.org_keys = Some(org_keys);
@@ -378,6 +382,14 @@ async fn unlock_state(
     if state.lock().await.needs_unlock() {
         let db = load_db().await?;
 
+        let config = rbw::config::Config::load_async().await?;
+        if let Some((keys, org_keys)) =
+            try_load_session(&config, &db).await
+        {
+            unlock_success(state, keys, org_keys).await?;
+            return Ok(());
+        }
+
         let Some(kdf) = db.kdf else {
             return Err(anyhow::anyhow!("failed to find kdf type in db"));
         };
@@ -391,12 +403,12 @@ async fn unlock_state(
         let memory = db.memory;
         let parallelism = db.parallelism;
 
-        let Some(protected_key) = db.protected_key else {
+        let Some(ref protected_key) = db.protected_key else {
             return Err(anyhow::anyhow!(
                 "failed to find protected key in db"
             ));
         };
-        let Some(protected_private_key) = db.protected_private_key else {
+        let Some(ref protected_private_key) = db.protected_private_key else {
             return Err(anyhow::anyhow!(
                 "failed to find protected private key in db"
             ));
@@ -438,6 +450,7 @@ async fn unlock_state(
                 &db.protected_org_keys,
             ) {
                 Ok((keys, org_keys)) => {
+                    try_save_session(&config, &db, &keys, &org_keys).await;
                     unlock_success(state, keys, org_keys).await?;
                     break;
                 }
@@ -816,6 +829,138 @@ async fn config_base_url() -> anyhow::Result<String> {
 async fn config_pinentry() -> anyhow::Result<String> {
     let config = rbw::config::Config::load_async().await?;
     Ok(config.pinentry)
+}
+
+fn session_fingerprint(protected_key: &str) -> String {
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(protected_key.as_bytes());
+    let hash: [u8; 32] = hasher.finalize().into();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        hash[0], hash[1], hash[2], hash[3]
+    )
+}
+
+async fn try_load_session(
+    config: &rbw::config::Config,
+    db: &rbw::db::Db,
+) -> Option<(
+    rbw::locked::Keys,
+    std::collections::HashMap<String, rbw::locked::Keys>,
+)> {
+    if !config.enable_pin_unlock {
+        return None;
+    }
+    let load_cmd = config.session_load_command.as_deref()?;
+    let protected_key = db.protected_key.as_deref()?;
+    let fp = session_fingerprint(protected_key);
+
+    let output = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(load_cmd)
+        .output()
+        .await
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let blob: serde_json::Value =
+        serde_json::from_slice(&output.stdout).ok()?;
+
+    let stored_fp = blob.get("fp")?.as_str()?;
+    if stored_fp != fp {
+        log::warn!(
+            "pin unlock: session fingerprint mismatch, \
+             falling back to pinentry"
+        );
+        return None;
+    }
+
+    let priv_b64 = blob.get("priv")?.as_str()?;
+    let priv_bytes = rbw::base64::decode(priv_b64).ok()?;
+    let mut priv_vec = rbw::locked::Vec::new();
+    priv_vec.extend(priv_bytes.iter().copied());
+    let keys = rbw::locked::Keys::new(priv_vec);
+
+    let mut org_keys = std::collections::HashMap::new();
+    if let Some(orgs) = blob.get("orgs").and_then(|o| o.as_object()) {
+        for (org_id, v) in orgs {
+            let org_b64 = v.as_str()?;
+            let org_bytes = rbw::base64::decode(org_b64).ok()?;
+            let mut org_vec = rbw::locked::Vec::new();
+            org_vec.extend(org_bytes.iter().copied());
+            org_keys
+                .insert(org_id.clone(), rbw::locked::Keys::new(org_vec));
+        }
+    }
+
+    Some((keys, org_keys))
+}
+
+async fn try_save_session(
+    config: &rbw::config::Config,
+    db: &rbw::db::Db,
+    keys: &rbw::locked::Keys,
+    org_keys: &std::collections::HashMap<String, rbw::locked::Keys>,
+) {
+    if !config.enable_pin_unlock {
+        return;
+    }
+    let Some(save_cmd) = config.session_save_command.as_deref() else {
+        return;
+    };
+    let Some(protected_key) = db.protected_key.as_deref() else {
+        return;
+    };
+
+    let fp = session_fingerprint(protected_key);
+    let priv_b64 = rbw::base64::encode(keys.data());
+
+    let mut orgs = serde_json::Map::new();
+    for (org_id, org_key) in org_keys {
+        orgs.insert(
+            org_id.clone(),
+            serde_json::Value::String(rbw::base64::encode(
+                org_key.data(),
+            )),
+        );
+    }
+
+    let blob = serde_json::json!({
+        "fp": fp,
+        "priv": priv_b64,
+        "orgs": orgs,
+    });
+    let blob_str = blob.to_string();
+
+    let mut child = match tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(save_cmd)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            log::warn!(
+                "pin unlock: failed to spawn session_save_command: {e}"
+            );
+            return;
+        }
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(blob_str.as_bytes()).await {
+            log::warn!(
+                "pin unlock: failed to write to session_save_command: {e}"
+            );
+        }
+    }
+
+    if let Err(e) = child.wait().await {
+        log::warn!("pin unlock: session_save_command failed: {e}");
+    }
 }
 
 pub async fn subscribe_to_notifications(

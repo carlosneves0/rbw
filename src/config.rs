@@ -22,6 +22,11 @@ pub struct Config {
     // backcompat, no longer generated in new configs
     #[serde(skip_serializing)]
     pub device_id: Option<String>,
+    #[serde(default)]
+    pub enable_pin_unlock: bool,
+    pub session_load_command: Option<String>,
+    pub session_save_command: Option<String>,
+    pub session_clear_command: Option<String>,
 }
 
 impl Default for Config {
@@ -38,6 +43,10 @@ impl Default for Config {
             pinentry: default_pinentry(),
             client_cert_path: None,
             device_id: None,
+            enable_pin_unlock: false,
+            session_load_command: None,
+            session_save_command: None,
+            session_clear_command: None,
         }
     }
 }

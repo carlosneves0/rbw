@@ -109,6 +109,10 @@ impl Keys {
     pub fn mac_key(&self) -> &[u8] {
         &self.keys.data()[32..64]
     }
+
+    pub fn data(&self) -> &[u8] {
+        self.keys.data()
+    }
 }
 
 #[derive(Clone)]
